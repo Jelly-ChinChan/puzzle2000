@@ -126,14 +126,6 @@ def load_question_bank(xlsx_path="puzzle2000.xlsx"):
     自動對應：
       english_col ← ["english","英文","term","英文名","en","english term"]
       chinese_col ← ["chinese","中文","名稱","name","cn","chinese name","中文名"]
-
-    回傳:
-    {
-        "ok": bool,
-        "error": str,
-        "bank": [ { "english":..., "chinese":...}, ... ],
-        "debug_cols": [...]
-    }
     """
     try:
         df = pd.read_excel(xlsx_path)
@@ -234,20 +226,33 @@ SUBMODE_LIST_FOR_MIX = [
 # ===================== 狀態初始化 =====================
 def init_quiz_state():
     """初始化 quiz 運行用 state，不動玩家個資"""
-    st.session_state.round = 1                 # 當前回合 (1..MAX_ROUNDS) / None=結束
-    st.session_state.cur_round_qidx = []       # 這回合的題目 index 清單
-    st.session_state.cur_idx_in_round = 0      # 目前在第幾題 (0-based)
-    st.session_state.score_this_round = 0      # 本回合得分
-    st.session_state.submitted = False         # 這一題是否已經送出
-    st.session_state.last_feedback = ""        # 顯示在題目下方的HTML
-    st.session_state.answer_cache = ""         # 模式三的輸入暫存
-    st.session_state.options_cache = {}        # (qidx, submode_code)-> {"display":[...]}
-    st.session_state.submode_per_question = [] # 與 cur_round_qidx 對齊
-    st.session_state.records = []              # 全部作答紀錄(跨回合)
-    st.session_state.used_keys = set()         # 用過的英文詞，避免重複
-    st.session_state.ask_continue = False      # 回合結束後：要不要繼續？出現詢問畫面
-    st.session_state.quiz_done = False         # 全部結束了沒
-    st.session_state.show_wrong_review = False # 是否顯示錯題回顧畫面
+    st.session_state.round = 1
+    st.session_state.cur_round_qidx = []
+    st.session_state.cur_idx_in_round = 0
+    st.session_state.score_this_round = 0
+    st.session_state.submitted = False
+    st.session_state.last_feedback = ""
+    st.session_state.answer_cache = ""
+    st.session_state.options_cache = {}
+    st.session_state.submode_per_question = []
+    st.session_state.records = []
+    st.session_state.used_keys = set()
+    st.session_state.ask_continue = False
+    st.session_state.quiz_done = False
+    st.session_state.show_wrong_review = False
+
+    # 給 Enter 用的暫存
+    st.session_state._pending_qidx = None
+    st.session_state._pending_submode = None
+    st.session_state._pending_correct_answer = None
+    st.session_state._pending_item = None
+
+    # 🔴 新增：Enter 第二次要當「下一題」
+    st.session_state._enter_pressed_next = False
+
+    # Enter callback → 主流程做事 用的暫存
+    if "_enter_pressed" in st.session_state:
+        del st.session_state["_enter_pressed"]
 
     if "session_id" not in st.session_state:
         st.session_state.session_id = str(uuid.uuid4())
@@ -274,7 +279,12 @@ def ensure_state_ready():
         "used_keys",
         "ask_continue",
         "quiz_done",
-        "show_wrong_review"
+        "show_wrong_review",
+        "_pending_qidx",
+        "_pending_submode",
+        "_pending_correct_answer",
+        "_pending_item",
+        "_enter_pressed_next",   # 🔴 新增
     ]
     if any(k not in st.session_state for k in base_keys):
         if "mode_locked" not in st.session_state:
@@ -292,17 +302,14 @@ def ensure_state_ready():
 
 def start_new_round():
     """抽新回合10題 + 安排子模式"""
-    # 避免重複：以 english 當 key
     remaining = [
         i for i, it in enumerate(QUESTION_BANK)
         if it["english"] not in st.session_state.used_keys
     ]
-    # 如果都用光了，就清空 used_keys
     if not remaining:
         st.session_state.used_keys = set()
         remaining = list(range(len(QUESTION_BANK)))
 
-    # 抽題
     if len(remaining) <= QUESTIONS_PER_ROUND:
         chosen = remaining[:]
         random.shuffle(chosen)
@@ -318,7 +325,6 @@ def start_new_round():
     st.session_state.options_cache = {}
     st.session_state.ask_continue = False
 
-    # 產生每題子模式
     if st.session_state.chosen_mode_label == MODE_4:
         st.session_state.submode_per_question = [
             random.choice(SUBMODE_LIST_FOR_MIX) for _ in chosen
@@ -330,20 +336,11 @@ def start_new_round():
 
 ensure_state_ready()
 if st.session_state.mode_locked and st.session_state.round and not st.session_state.cur_round_qidx:
-    # first entry into quiz page after picking mode
     start_new_round()
 
 
 # ===================== 工具：產生選項 (for MC modes) =====================
 def get_options_for_q(qidx, submode_code):
-    """
-    submode_code:
-      eng_to_chi_mc    題幹 English，選 Chinese
-      chi_to_eng_mc    題幹 Chinese，選 English
-      chi_to_eng_input 手寫 => 不用選項
-    回傳:
-      { "display": [...兩個選項字串...] }  (only for MC)
-    """
     key = (qidx, submode_code)
     if key in st.session_state.options_cache:
         return st.session_state.options_cache[key]
@@ -358,47 +355,40 @@ def get_options_for_q(qidx, submode_code):
                if it["chinese"].strip() != correct_ch]
 
     if submode_code == "eng_to_chi_mc":
-        # 正解 = 中文
         distractor = random.choice(pool_ch) if pool_ch else "???"
         opts = [correct_ch, distractor]
 
     elif submode_code == "chi_to_eng_mc":
-        # 正解 = English
         distractor = random.choice(pool_en) if pool_en else "???"
         opts = [correct_en, distractor]
 
     else:
-        # 手寫模式不需要選項
         st.session_state.options_cache[key] = {"display": []}
         return {"display": []}
 
     random.shuffle(opts)
     st.session_state.options_cache[key] = {"display": opts[:]}
+
     return {"display": opts[:]}
 
 
 def build_question_prompt(qidx, submode_code):
-    """回傳題目文字 + 正解(英/中) + 額外提示(模式三)"""
     item = QUESTION_BANK[qidx]
     en = item["english"].strip()
     ch = item["chinese"].strip()
 
     if submode_code == "eng_to_chi_mc":
-        # 給英文，問中文
         prompt_txt = en
         question_text = f'「{prompt_txt}」對應的正確中文是？'
         correct_answer = ch
         hint = ""
     elif submode_code == "chi_to_eng_mc":
-        # 給中文，問英文 (選擇)
         prompt_txt = ch
         question_text = f'「{prompt_txt}」的正確英文是？'
         correct_answer = en
         hint = ""
     else:
-        # chi_to_eng_input：給中文，手寫英文
         prompt_txt = ch
-        # 提示：英文首尾字母
         if len(en) >= 2:
             hint = f"(提示: {en[0]} ... {en[-1]})"
         else:
@@ -410,13 +400,43 @@ def build_question_prompt(qidx, submode_code):
 
 
 def prompt_for_record(qidx, submode_code):
-    """存進 records 裡的題幹文字"""
     item = QUESTION_BANK[qidx]
     if submode_code == "eng_to_chi_mc":
         return item["english"].strip()
     else:
-        # chi_to_eng_mc or chi_to_eng_input
         return item["chinese"].strip()
+
+
+# ========== 🔑 修改版：給「按 Enter」用的 callback ==========
+def submit_text_answer():
+    """
+    callback 只負責把這次 Enter 的資訊塞進 session_state，
+    真正的 handle_action + rerun 放在主流程做，避免 callback 裡 rerun 出現黃框
+    """
+    qidx = st.session_state.get("_pending_qidx", None)
+    submode_code = st.session_state.get("_pending_submode", None)
+    correct_answer = st.session_state.get("_pending_correct_answer", None)
+    item = st.session_state.get("_pending_item", None)
+
+    if qidx is None or submode_code is None or correct_answer is None or item is None:
+        return
+
+    typed_val = st.session_state.get(f"inp_{qidx}", "")
+
+    # 🔁 修改：如果這一題已經提交過了，再按一次 Enter → 當成「下一題」
+    if st.session_state.get("submitted", False):
+        # 只是標記一下，主流程會用現在這題的 pending 資料去走「下一題」
+        st.session_state._enter_pressed_next = True
+        return
+
+    # 第一次 Enter → 送出
+    st.session_state._enter_pressed = (
+        qidx,
+        submode_code,
+        correct_answer,
+        item,
+        typed_val
+    )
 
 
 # ===================== 回合內 top 卡 =====================
@@ -458,12 +478,10 @@ def render_question_block():
 
     st.markdown(f"<h2>Q{cur_pos + 1}. {qtext}</h2>", unsafe_allow_html=True)
 
-    user_choice_label = None
-    typed_answer = None
-
     if submode_code in ["eng_to_chi_mc", "chi_to_eng_mc"]:
         payload = get_options_for_q(qidx, submode_code)
         options_disp = payload["display"]
+        user_choice_label = None
         if options_disp:
             user_choice_label = st.radio(
                 "",
@@ -474,31 +492,33 @@ def render_question_block():
         return qidx, submode_code, correct_answer, item, ("mc", user_choice_label, payload)
 
     else:
-        # 手寫模式
+        # ====== 模式三：手寫 ======
+        # 把這一題的資訊存起來，等等 text_input on_change 要用
+        st.session_state._pending_qidx = qidx
+        st.session_state._pending_submode = submode_code
+        st.session_state._pending_correct_answer = correct_answer
+        st.session_state._pending_item = item
+
         default_val = st.session_state.answer_cache if st.session_state.submitted else ""
+
         typed_answer = st.text_input(
             "請輸入英文答案：",
             value=default_val,
             key=f"inp_{qidx}",
             label_visibility="collapsed",
             placeholder="Type the English term here",
+            on_change=submit_text_answer,   # ← Enter 會叫剛剛那個 callback
         )
         return qidx, submode_code, correct_answer, item, ("input", typed_answer, None)
 
 
 # ===================== 處理作答按鈕 =====================
 def handle_action(qidx, submode_code, correct_answer, item, user_input):
-    """
-    user_input:
-      ("mc", chosen_label, payload)
-      ("input", typed_answer, None)
-    """
     ui_type, data, payload = user_input
 
     # 把正確英文記錄進 used_keys，避免重複抽
     st.session_state.used_keys.add(item["english"].strip())
 
-    # 決定學生答案字串
     if ui_type == "mc":
         if data is None:
             st.warning("請先選擇一個選項。")
@@ -506,28 +526,24 @@ def handle_action(qidx, submode_code, correct_answer, item, user_input):
         student_answer = data.strip()
     else:
         student_answer = (data or "").strip()
-        # 同時緩存到 answer_cache，方便重新rerun時保留
         st.session_state.answer_cache = student_answer
 
-    # 判斷正確與否 (模式三：不理大小寫 / 前後空白)
     is_correct = (student_answer.lower() == correct_answer.lower())
 
-    # 如果還沒 submit -> 這次當成交卷
+    # 第一次進來 → 記錄答題 + 顯示回饋
     if not st.session_state.submitted:
         st.session_state.submitted = True
 
-        # 記錄
         st.session_state.records.append((
-            st.session_state.round,           # 回合數
-            prompt_for_record(qidx, submode_code),  # 題幹(中文或英文)
-            student_answer,                   # 學生答
-            correct_answer,                   # 正解
-            is_correct,                       # bool
+            st.session_state.round,
+            prompt_for_record(qidx, submode_code),
+            student_answer,
+            correct_answer,
+            is_correct,
             (payload["display"] if (payload and "display" in payload) else None),
-            submode_code                      # 題型
+            submode_code
         ))
 
-        # 設定 feedback
         if is_correct:
             st.session_state.score_this_round += 1
             st.session_state.last_feedback = (
@@ -535,51 +551,47 @@ def handle_action(qidx, submode_code, correct_answer, item, user_input):
             )
         else:
             if submode_code == "eng_to_chi_mc":
-                # 給英文->中文
                 st.session_state.last_feedback = (
                     f"<div class='feedback-small feedback-wrong'>❌ Incorrect. "
                     f"正確中文：{item['chinese'].strip()} "
                     f"（English: {item['english'].strip()}）</div>"
                 )
             elif submode_code == "chi_to_eng_mc":
-                # 給中文->英文(選)
                 st.session_state.last_feedback = (
                     f"<div class='feedback-small feedback-wrong'>❌ Incorrect. "
                     f"正確英文：{item['english'].strip()} "
                     f"（中文：{item['chinese'].strip()}）</div>"
                 )
             else:
-                # 手寫
                 st.session_state.last_feedback = (
                     f"<div class='feedback-small feedback-wrong'>❌ Incorrect. "
                     f"正確英文：{item['english'].strip()} "
                     f"（中文：{item['chinese'].strip()}）</div>"
                 )
 
-        st.rerun()
-        return
+        return  # 第一次進來這裡就結束，交給前端按「下一題」
 
-    # 如果已經 submit 了 -> 這次按視為「下一題」
+    # 第二次進來 → 真的進下一題
     else:
-        # 進下一題
         st.session_state.cur_idx_in_round += 1
         st.session_state.submitted = False
         st.session_state.last_feedback = ""
         st.session_state.answer_cache = ""
 
-        # 回合是否打完？
+        # 清掉 pending，避免下一題誤觸
+        st.session_state._pending_qidx = None
+        st.session_state._pending_submode = None
+        st.session_state._pending_correct_answer = None
+        st.session_state._pending_item = None
+        st.session_state._enter_pressed_next = False  # 🔴 請記得清
+
         if st.session_state.cur_idx_in_round >= len(st.session_state.cur_round_qidx):
-            # 回合完整結束
-            # 是否還可以下一回合？
             if st.session_state.round < MAX_ROUNDS:
-                # 問要不要繼續
                 st.session_state.ask_continue = True
             else:
-                # 第三回合打完，整個結束
                 st.session_state.quiz_done = True
                 st.session_state.round = None
 
-        st.rerun()
         return
 
 
@@ -595,7 +607,6 @@ def render_continue_prompt():
     col_yes, col_no = st.columns(2)
     with col_yes:
         if st.button("Yes ▶ 下一回合"):
-            # 進入下一回合
             st.session_state.round += 1
             st.session_state.ask_continue = False
             start_new_round()
@@ -611,7 +622,6 @@ def render_continue_prompt():
 
 # ===================== 最後總結 + 錯題回顧 =====================
 def render_final_summary():
-    # 計算總成績
     total_answered = len(st.session_state.records)
     total_correct = sum(1 for rec in st.session_state.records if rec[4])
     acc = (total_correct / total_answered * 100) if total_answered else 0.0
@@ -623,14 +633,12 @@ def render_final_summary():
 
     wrong_list = [r for r in st.session_state.records if not r[4]]
     if wrong_list:
-        # 顯示一個按鈕才能打開錯題，避免一開始太多文字
         if st.button("📚 顯示本次錯題回顧"):
             st.session_state.show_wrong_review = True
             st.rerun()
     else:
         st.info("恭喜！沒有錯題 🎉")
 
-    # 再玩一次 / 回到模式選擇
     st.markdown("---")
     if st.button("🔄 再玩一次（同模式）"):
         init_quiz_state()
@@ -652,18 +660,14 @@ def render_wrong_review():
         return
 
     st.subheader("❌ 錯題回顧")
-    # records: (round, prompt, student_answer, correct_answer, is_correct, opts, submode_code)
     for idx, rec in enumerate(wrong_list, start=1):
         rnd, prompt_txt, stu_ans, corr_ans, _, _, submode_code = rec
         st.markdown(f"**#{idx} (回合 {rnd})**")
         if submode_code == "eng_to_chi_mc":
-            # prompt_txt 是 English 單字
             st.write(f"英文題目：{prompt_txt}")
             st.write(f"你的中文答案：{stu_ans}")
             st.write(f"正確中文：{corr_ans}")
         else:
-            # chi_to_eng_mc / chi_to_eng_input
-            # prompt_txt 是 中文詞
             st.write(f"中文題目：{prompt_txt}")
             st.write(f"你的英文答案：{stu_ans}")
             st.write(f"正確英文：{corr_ans}")
@@ -682,10 +686,7 @@ def render_mode_select_page():
         key="mode_pick_for_start"
     )
 
-
-
     if st.button("開始作答 ▶"):
-        # 鎖模式
         st.session_state.chosen_mode_label = chosen
         st.session_state.mode_locked = True
         init_quiz_state()
@@ -696,6 +697,45 @@ def render_mode_select_page():
 
 # ===================== Page B：測驗頁 =====================
 def render_quiz_page():
+    # 🔴 Step 0：先處理「這題已經交卷了，又按一次 Enter → 要下一題」
+    if st.session_state.get("_enter_pressed_next", False):
+        # 我們要用 pending 的資料做「進下一題」
+        qidx = st.session_state.get("_pending_qidx", None)
+        submode_code = st.session_state.get("_pending_submode", None)
+        correct_answer = st.session_state.get("_pending_correct_answer", None)
+        item = st.session_state.get("_pending_item", None)
+        typed_val = st.session_state.get(f"inp_{qidx}", "") if qidx is not None else ""
+
+        if None not in (qidx, submode_code, correct_answer, item):
+            handle_action(
+                qidx,
+                submode_code,
+                correct_answer,
+                item,
+                ("input", typed_val, None)
+            )
+            st.rerun()
+        else:
+            # 萬一資料不齊，就把旗標清掉避免卡死
+            st.session_state._enter_pressed_next = False
+
+    # 🔴 Step 1：處理「第一次 Enter → 送出」
+    if "_enter_pressed" in st.session_state:
+        qidx, submode_code, correct_answer, item, typed_val = st.session_state._enter_pressed
+        # 處理完就刪掉，避免重複處理
+        del st.session_state._enter_pressed
+
+        # 這裡的 handle_action() 會根據 submitted 狀態決定是「送出」還是「下一題」
+        handle_action(
+            qidx,
+            submode_code,
+            correct_answer,
+            item,
+            ("input", typed_val, None)
+        )
+        # 在主流程這裡 rerun，不會出現黃色框
+        st.rerun()
+
     # sidebar
     with st.sidebar:
         st.markdown("### 你的資訊")
@@ -715,53 +755,44 @@ def render_quiz_page():
 
     # 主區邏輯
     if st.session_state.quiz_done:
-        # 整個遊戲結束
         render_final_summary()
         if st.session_state.show_wrong_review:
             st.markdown("---")
             render_wrong_review()
         return
 
-    # 還沒結束整個遊戲，但一回合打完，正在問要不要繼續
     if st.session_state.ask_continue:
         render_continue_prompt()
         return
 
-    # 回合中 (normal question flow)
     if st.session_state.round:
         render_top_card()
         qidx, submode_code, correct_answer, item, user_input = render_question_block()
 
-        # 如果本題已經提交，顯示 feedback
         if st.session_state.submitted and st.session_state.last_feedback:
             st.markdown(st.session_state.last_feedback, unsafe_allow_html=True)
 
-        # 主按鈕
         label_now = "下一題" if st.session_state.submitted else "送出答案"
         if st.button(label_now, key="action_btn"):
             handle_action(qidx, submode_code, correct_answer, item, user_input)
+            st.rerun()
 
-        # 題目提交後的小複習
         if st.session_state.submitted and st.session_state.records:
             last = st.session_state.records[-1]
-            # last: (round, prompt_txt, stu_ans, correct_answer, is_correct, opts, submode_code)
             _, prompt_txt, _, corr, _, opts_disp, last_mode = last
 
             st.markdown("---")
             if last_mode == "eng_to_chi_mc":
-                # prompt_txt 是英文，corr 是正確中文
                 st.markdown(
                     f"**正確中文：{item['chinese'].strip()}** "
                     f"(English: {item['english'].strip()})"
                 )
             else:
-                # chi_to_eng_mc / chi_to_eng_input
                 st.markdown(
                     f"**正確英文：{item['english'].strip()}** "
                     f"(中文：{item['chinese'].strip()})"
                 )
 
-            # 顯示本題兩個選項（若是選擇題）
             if last_mode in ["eng_to_chi_mc", "chi_to_eng_mc"] and opts_disp:
                 st.markdown("**本題兩個選項：**")
                 nice_list = []
@@ -781,7 +812,6 @@ def render_quiz_page():
                 st.markdown("、".join(nice_list))
 
     else:
-        # 理論上不應該到這（round=None 但 quiz_done=False 情況少見）
         st.session_state.quiz_done = True
         st.rerun()
 
